@@ -3,6 +3,7 @@ import logging
 
 import requests
 
+from utils import fun_proxy
 from utils.fun_config import get_ai_chat_config
 
 logger = logging.getLogger(__name__)
@@ -89,7 +90,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "add_rss_subscription",
-            "description": "添加RSS订阅源到qBittorrent，输入RSS链接和保存路径",
+            "description": "添加RSS订阅源到下载器，输入RSS链接和保存路径",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -111,7 +112,7 @@ TOOLS = [
         "function": {
             "name": "subscribe_rss_search",
             "description": (
-                "【通过 RSS 搜索链接订阅】把空格拼接的关键词拼成当前 RSS 站点的搜索链接，作为订阅源加入 qBittorrent。"
+                "【通过 RSS 搜索链接订阅】把空格拼接的关键词拼成当前 RSS 站点的搜索链接，作为订阅源加入下载器。"
                 "关键词必须先用 search_rss_bangumi 验证过，确认结果中每一集都唯一且符合要求（指定字幕组/分辨率/语言）后再调用；"
                 "只写番剧名会导致同时订阅到多个字幕组，同一集出现重复版本，"
                 "应写成「番剧名 字幕组 分辨率 语言」这样的组合。"
@@ -136,7 +137,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "get_rss_feeds",
-            "description": "获取qBittorrent中当前的RSS订阅源列表和RSS条目",
+            "description": "获取下载器中当前的RSS订阅源列表和RSS条目",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -154,7 +155,7 @@ TOOLS = [
         "function": {
             "name": "delete_rss_subscription",
             "description": (
-                "删除qBittorrent中已订阅的RSS订阅源。feed_path 需与 get_rss_feeds 返回的订阅源名称完全一致，"
+                "删除下载器中已订阅的RSS订阅源。feed_path 需与 get_rss_feeds 返回的订阅源名称完全一致，"
                 "删除前应先调用 get_rss_feeds 确认名称，且必须经用户确认后再执行"
             ),
             "parameters": {
@@ -173,7 +174,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "set_rss_download_rule",
-            "description": "为qBittorrent的RSS订阅设置自动下载规则。需要规则名称和规则定义(JSON格式)",
+            "description": "为下载器的RSS订阅设置自动下载规则。需要规则名称和规则定义(JSON格式)",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -183,7 +184,7 @@ TOOLS = [
                     },
                     "rule_def": {
                         "type": "object",
-                        "description": "规则定义，包含enabled(true/false)、mustContain(必须包含的文本)、mustNotContain(不得包含的文本)、useRegex(true/false)、episodeFilter(剧集过滤)、smartFilter(true/false)、previouslyMatchedEpisodes(之前匹配的剧集列表)、affectedFeeds(受影响的RSS源URL列表)、enabled(是否启用)等字段"
+                        "description": "规则定义，包含enabled(true/false)、mustContain(必须包含的文本)、mustNotContain(不得包含的文本)、useRegex(true/false)、episodes(剧集过滤，如1-12,13)、feedIds(生效的订阅源ID列表，空表示全部)、savePath(保存目录，留空使用默认)、addPaused(是否暂停添加)等字段"
                     }
                 },
                 "required": ["rule_name", "rule_def"]
@@ -194,7 +195,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "get_rss_rules",
-            "description": "获取qBittorrent中已有的RSS下载器规则列表",
+            "description": "获取下载器中已有的RSS下载规则列表",
             "parameters": {
                 "type": "object",
                 "properties": {},
@@ -207,7 +208,7 @@ TOOLS = [
         "function": {
             "name": "delete_rss_download_rule",
             "description": (
-                "删除qBittorrent中已存在的RSS下载规则。rule_name 需与 get_rss_rules 返回的规则名称完全一致，"
+                "删除下载器中已存在的RSS下载规则。rule_name 需与 get_rss_rules 返回的规则名称完全一致，"
                 "删除前应先调用 get_rss_rules 确认名称，且必须经用户确认后再执行"
             ),
             "parameters": {
@@ -226,7 +227,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "add_download_task",
-            "description": "添加下载任务到qBittorrent，可以传入磁力链接、种子URL或直接下载链接",
+            "description": "添加下载任务到下载器，可以传入磁力链接、种子URL或直接下载链接",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -247,7 +248,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "get_download_status",
-            "description": "获取qBittorrent当前下载任务列表和状态",
+            "description": "获取下载器当前下载任务列表和状态",
             "parameters": {
                 "type": "object",
                 "properties": {},
@@ -347,19 +348,10 @@ def _search_bangumi_api(keyword, limit=10):
 
 
 def _count_rss_items(feeds_data):
-    """统计 RSS 条目总数"""
-    if not isinstance(feeds_data, dict):
+    """统计 RSS 条目总数（新接口返回订阅数组）"""
+    if not isinstance(feeds_data, list):
         return 0
-    total = 0
-    for feed_key, feed_val in feeds_data.items():
-        if isinstance(feed_val, dict):
-            for key, val in feed_val.items():
-                if isinstance(val, list):
-                    total += len(val)
-                elif isinstance(val, dict) and "item" in val:
-                    items = val.get("item", [])
-                    total += len(items) if isinstance(items, list) else 1
-    return total
+    return sum(len(feed.get("articles") or []) for feed in feeds_data)
 
 
 def _summarize_torrents(torrents):
@@ -369,27 +361,25 @@ def _summarize_torrents(torrents):
     summaries = []
     for t in torrents:
         name = t.get("name", "未知")
-        progress = t.get("progress", 0)
+        progress = float(t.get("progress") or 0)
         state = t.get("state", "unknown")
         size = t.get("size", 0)
-        summaries.append(f"{name} | 进度: {progress*100:.1f}% | 状态: {state} | 大小: {size/(1024**3):.2f}GB")
+        summaries.append(f"{name} | 进度: {progress:.1f}% | 状态: {state} | 大小: {size/(1024**3):.2f}GB")
     return "\n".join(summaries[:20])  # 最多返回20条
 
 
 def _summarize_rss_rules(rules):
     """汇总 RSS 下载规则"""
-    if not isinstance(rules, dict):
+    if not isinstance(rules, list):
         return json.dumps(rules, ensure_ascii=False)
     summaries = []
-    for name, rule in rules.items():
+    for rule in rules:
+        name = rule.get("name", "")
         enabled = rule.get("enabled", False)
         must_contain = rule.get("mustContain", "")
         must_not = rule.get("mustNotContain", "")
-        feeds = rule.get("affectedFeeds", [])
         status = "启用" if enabled else "禁用"
         line = f"[{status}] {name} | 必须包含: {must_contain or '无'} | 排除: {must_not or '无'}"
-        if feeds:
-            line += f" | 订阅源: {', '.join(feeds[:3])}"
         summaries.append(line)
     return "\n".join(summaries) if summaries else "暂无RSS下载规则"
 
@@ -431,140 +421,117 @@ def _execute_tool(name, arguments):
             ai_text = json.dumps(raw, ensure_ascii=False)
             return ai_text, "SubgroupList", raw
 
-        # ---------- qBittorrent 工具 ----------
+        # ---------- 下载器 / RSS 工具 ----------
         elif name == "subscribe_rss_search":
             from crawler.get_info import build_rss_search_url
-            from api.api_qBittorrent import addFeed
+            from utils import downloader
             keyword = (arguments.get("keyword") or "").strip()
             if not keyword:
                 return "订阅关键词不能为空", None, {"message": "订阅关键词不能为空"}
             url = build_rss_search_url(keyword, url_encode=True)
-            result = addFeed({"url": url, "path": arguments.get("path", "")})
-            if result.status_code == 200:
+            try:
+                downloader.add_feed(url, name=arguments.get("path", ""))
                 return f"已通过 RSS 搜索链接订阅: {url}", None, {"message": f"已订阅: {url}"}
-            return f"订阅失败 (HTTP {result.status_code})", None, {"message": f"订阅失败: HTTP {result.status_code}"}
+            except Exception as e:
+                return f"订阅失败: {e}", None, {"message": f"订阅失败: {e}"}
 
         elif name == "add_rss_subscription":
-            from api.api_qBittorrent import addFeed
+            from utils import downloader
             url = arguments.get("url", "")
-            path = arguments.get("path", "")
-            result = addFeed({"url": url, "path": path})
-            if result.status_code == 200:
+            try:
+                downloader.add_feed(url, name=arguments.get("path", ""))
                 return f"已成功添加RSS订阅: {url}", None, {"message": f"已添加RSS订阅: {url}"}
-            return f"添加RSS订阅失败 (HTTP {result.status_code})", None, {"message": f"添加失败: HTTP {result.status_code}"}
+            except Exception as e:
+                return f"添加RSS订阅失败: {e}", None, {"message": f"添加失败: {e}"}
 
         elif name == "get_rss_feeds":
-            from api.api_qBittorrent import get_rss_items
-            with_data = arguments.get("withData", False)
-            params = {"withData": with_data} if with_data else {}
-            items_result = get_rss_items(params)
-            feeds_data = {}
+            from utils import downloader
+            with_data = bool(arguments.get("withData", False))
             try:
-                feeds_data = items_result.json() if items_result.status_code == 200 else {}
-            except Exception:
-                pass
-            if not isinstance(feeds_data, dict) or not feeds_data:
+                feeds = downloader.list_feeds(with_data=with_data)
+            except Exception as e:
+                return f"获取RSS订阅失败: {e}", None, {"message": f"获取RSS订阅失败: {e}"}
+            if not feeds:
                 return "当前没有RSS订阅源", None, {"message": "当前没有RSS订阅源"}
-            item_count = _count_rss_items(feeds_data)
             ai_text = json.dumps({
-                "feeds": list(feeds_data.keys()),
-                "total_items": item_count
+                "feeds": [feed.get("name") for feed in feeds],
+                "total_items": _count_rss_items(feeds),
             }, ensure_ascii=False)
-            return ai_text, "SubscribeTable", feeds_data
+            return ai_text, "SubscribeTable", feeds
 
         elif name == "delete_rss_subscription":
-            from api.api_qBittorrent import remove_item, get_rss_items
+            from utils import downloader
             feed_path = arguments.get("feed_path", "")
             if not feed_path:
                 return "请提供要删除的订阅源名称", None, {"message": "请提供要删除的订阅源名称"}
-            feeds = []
-            items_result = get_rss_items()
-            if items_result.status_code == 200:
-                try:
-                    feeds = list((items_result.json() or {}).keys())
-                except Exception:
-                    feeds = []
-            if feeds and feed_path not in feeds:
-                tip = f"订阅源 '{feed_path}' 不存在，当前订阅源: {', '.join(feeds)}"
+            feeds = downloader.list_feeds(with_data=False)
+            target = next((feed for feed in feeds if feed.get("name") == feed_path), None)
+            if target is None:
+                tip = f"订阅源 '{feed_path}' 不存在，当前订阅源: {', '.join(f.get('name', '') for f in feeds)}"
                 return tip, None, {"message": tip}
-            result = remove_item({"path": feed_path})
-            if result.status_code == 200:
+            try:
+                downloader.remove_feeds([target["id"]])
                 return f"已成功删除RSS订阅源: {feed_path}", None, {"message": f"已删除订阅源: {feed_path}"}
-            return f"删除订阅源失败 (HTTP {result.status_code})", None, {"message": f"删除失败: HTTP {result.status_code}"}
+            except Exception as e:
+                return f"删除订阅源失败: {e}", None, {"message": f"删除失败: {e}"}
 
         elif name == "set_rss_download_rule":
-            from api.api_qBittorrent import set_rule
-            import json as _json
+            from utils import downloader
             rule_name = arguments.get("rule_name", "")
             rule_def = arguments.get("rule_def", {})
             if not rule_name or not rule_def:
                 return "规则名称和规则定义不能为空", None, {"message": "规则名称和规则定义不能为空"}
-
-            data = {
-                "ruleName": rule_name,
-                "ruleDef": _json.dumps(rule_def, ensure_ascii=False)
-            }
-            result = set_rule(data)
-            if result.status_code == 200:
+            try:
+                downloader.save_rule(rule_name, rule_def)
                 return f"已成功设置RSS下载规则: {rule_name}", None, {"message": f"已设置RSS下载规则: {rule_name}"}
-            return f"设置RSS规则失败 (HTTP {result.status_code})", None, {"message": f"设置失败: HTTP {result.status_code}"}
+            except Exception as e:
+                return f"设置RSS规则失败: {e}", None, {"message": f"设置失败: {e}"}
 
         elif name == "get_rss_rules":
-            from api.api_qBittorrent import get_rss_rules
-            result = get_rss_rules()
-            if result.status_code == 200:
-                try:
-                    rules = result.json()
-                    ai_text = json.dumps(rules, ensure_ascii=False)
-                    summary = _summarize_rss_rules(rules)
-                    return ai_text, None, {"message": summary}
-                except Exception:
-                    return "获取RSS规则失败，无法解析返回数据", None, {"message": "获取RSS规则失败"}
-            return f"获取RSS规则失败 (HTTP {result.status_code})", None, {"message": f"获取失败: HTTP {result.status_code}"}
+            from utils import downloader
+            try:
+                rules = downloader.list_rules()
+            except Exception as e:
+                return f"获取RSS规则失败: {e}", None, {"message": f"获取失败: {e}"}
+            return json.dumps(rules, ensure_ascii=False), None, {"message": _summarize_rss_rules(rules)}
 
         elif name == "delete_rss_download_rule":
-            from api.api_qBittorrent import remove_rule, get_rss_rules
+            from utils import downloader
             rule_name = arguments.get("rule_name", "")
             if not rule_name:
                 return "请提供要删除的规则名称", None, {"message": "请提供要删除的规则名称"}
-            rule_names = []
-            rules_result = get_rss_rules()
-            if rules_result.status_code == 200:
-                try:
-                    rule_names = list((rules_result.json() or {}).keys())
-                except Exception:
-                    rule_names = []
-            if rule_names and rule_name not in rule_names:
+            rule_names = [rule.get("name") for rule in downloader.list_rules()]
+            if rule_name not in rule_names:
                 tip = f"规则 '{rule_name}' 不存在，当前规则: {', '.join(rule_names)}"
                 return tip, None, {"message": tip}
-            result = remove_rule({"ruleName": rule_name})
-            if result.status_code == 200:
+            try:
+                downloader.remove_rule(rule_name)
                 return f"已成功删除RSS下载规则: {rule_name}", None, {"message": f"已删除规则: {rule_name}"}
-            return f"删除RSS下载规则失败 (HTTP {result.status_code})", None, {"message": f"删除失败: HTTP {result.status_code}"}
+            except Exception as e:
+                return f"删除RSS下载规则失败: {e}", None, {"message": f"删除失败: {e}"}
 
         elif name == "add_download_task":
-            from api.api_qBittorrent import add_torrents
+            from utils import downloader
             urls = arguments.get("urls", "")
-            savepath = arguments.get("savepath", "")
-            data = {"urls": urls}
-            if savepath:
-                data["savepath"] = savepath
-            result = add_torrents(data)
-            if result.status_code == 200:
-                return f"已成功添加下载任务", None, {"message": "下载任务已添加"}
-            return f"添加下载任务失败 (HTTP {result.status_code})", None, {"message": f"添加失败: HTTP {result.status_code}"}
+            if isinstance(urls, str):
+                urls = [line.strip() for line in urls.splitlines() if line.strip()]
+            if not urls:
+                return "下载链接不能为空", None, {"message": "下载链接不能为空"}
+            try:
+                result = downloader.add_torrents(
+                    urls, save_path=arguments.get("savepath", ""), paused=False)
+                return f"已添加下载任务 {result['added']} 个", None, {"message": "下载任务已添加"}
+            except Exception as e:
+                return f"添加下载任务失败: {e}", None, {"message": f"添加失败: {e}"}
 
         elif name == "get_download_status":
-            from api.api_qBittorrent import get_torrents_info
-            result = get_torrents_info()
-            if result.status_code == 200:
-                try:
-                    torrents = result.json()
-                    summary = _summarize_torrents(torrents)
-                    return summary, None, {"message": summary}
-                except Exception:
-                    return "获取下载状态失败，无法解析返回数据", None, {"message": "获取下载状态失败"}
-            return f"获取下载状态失败 (HTTP {result.status_code})", None, {"message": f"获取失败: HTTP {result.status_code}"}
+            from utils import downloader
+            try:
+                torrents = downloader.list_torrents()
+            except Exception as e:
+                return f"获取下载状态失败: {e}", None, {"message": f"获取失败: {e}"}
+            summary = _summarize_torrents(torrents)
+            return summary, None, {"message": summary}
 
         elif name == "match_download_rule":
             from utils.fun_config import update_used_rule, get_rule_config
@@ -801,7 +768,8 @@ def chat(message, conversation_id=None, username=""):
                     "stream": True
                 },
                 stream=True,
-                timeout=60
+                timeout=60,
+                proxies=fun_proxy.request_proxies("ai"),
             )
 
             if resp.status_code == 401:

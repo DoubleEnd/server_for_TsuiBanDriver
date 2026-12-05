@@ -1,19 +1,18 @@
 # server_for_TsuiBanDriver
 
 ## 简介
-这是一个用于 TsuiBanDriver 的服务器端应用程序，它提供了多种功能，包括与 qBittorrent 的交互、本地媒体库扫描，以及爬取字幕组信息和番剧信息。
+这是一个用于 TsuiBanDriver 的服务器端应用程序，它提供了内置下载器与 RSS 订阅、可选的外部 qBittorrent 对接、本地媒体库扫描，以及爬取字幕组信息和番剧信息。
 
 ## 功能
-- 与 qBittorrent 的交互，包括登录、添加 RSS 订阅链接、获取所有信息、设置下载规则、获取 qBittorrent 版本信息和个人信息。
-- 本地媒体库扫描：按配置的扫描目录与黑名单正则扫描本地视频，结果保存到 data/library.json。
+- 下载能力：默认使用内置下载器（libtorrent），也可切换到外部 qBittorrent；两种模式对外提供一致的种子与 RSS 接口。
+- RSS 订阅与自动下载规则：内置 RSS 抓取、文章去重、按规则自动添加种子。
+- 本地媒体库扫描：按配置的扫描目录与黑名单正则扫描本地视频，结果保存到 data/library.json；扫描时自动跳过尚未完成的下载文件。
 - 本地媒体播放：视频直读、封面/缩略图生成、外挂与内封字幕、外挂字体。
 - 爬取字幕组信息和番剧信息。
 
 ## 文件结构
 ```
 server_for_TsuiBanDriver
-├── api
-│   └── api_qBittorrent.py
 ├── app.py
 ├── assets
 │   ├── nginx.conf
@@ -26,15 +25,26 @@ server_for_TsuiBanDriver
 │   └── get_subgroupinfo.py
 ├── LICENSE.txt
 ├── README.md
+├── routes
+│   └── downloader.py
 └── utils
+    ├── downloader
+    │   ├── __init__.py
+    │   ├── builtin.py
+    │   ├── config.py
+    │   ├── qb_client.py
+    │   ├── rss_fetch.py
+    │   ├── rss_store.py
+    │   └── rules.py
     ├── fun_config.py
     ├── fun_nginx.py
     ├── fun_scan.py
     └── fun_request.py
 ```
 
-## API 文件
-- `api_qBittorrent.py`: 包含与 qBittorrent 的交互函数。
+## 下载器与 RSS
+- `routes/downloader.py`: 提供 `/downloader/*`、`/torrents*`、`/rss/*` 领域化接口。
+- `utils/downloader`: 下载器门面与双实现（内置 libtorrent / 外部 qBittorrent），以及自研 RSS 抓取、订阅存储与规则引擎。
 
 ## 爬虫文件
 - `get_info.py`: 包含获取番剧信息列表的函数。
@@ -52,6 +62,8 @@ server_for_TsuiBanDriver
 - `rule_config.json`: 包含规则配置。
 - `rule_info.json`: 包含规则信息。
 - `url_config.json`: 包含 URL 配置。
+- `downloader_config.json`: 包含下载器类型与内置下载器参数。
+- `rss_feeds.json`: 包含 RSS 订阅与文章缓存。
 - `scan_config.json`: 包含扫描目录与黑名单配置。
 
 ## 许可证

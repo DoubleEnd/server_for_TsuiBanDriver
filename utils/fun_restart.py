@@ -25,10 +25,19 @@ def _launch_command():
 
 def restart_process():
     args, cwd = _launch_command()
+    # 先释放单实例锁，否则新进程会被判定为重复实例而直接退出
+    from utils import fun_instance
+
+    fun_instance.release()
     logger.info(f"[restart] 启动新进程: {args}（工作目录: {cwd}）")
     # 启动失败会抛异常，此时不退出，避免后端直接挂掉
     subprocess.Popen(args, cwd=cwd)
-    # os._exit 不触发 atexit，这里手动归档日志
+    # os._exit 不触发 atexit：先保存下载器续传数据，再归档日志
+    from utils import downloader
+    try:
+        downloader.shutdown()
+    except Exception as e:
+        logger.warning(f"[restart] 保存下载器状态失败: {e}")
     archive_log()
     os._exit(0)
 

@@ -10,6 +10,23 @@ logger = logging.getLogger(__name__)
 user_bp = Blueprint('user', __name__)
 
 
+@user_bp.route("/currentUser", methods=["GET"])
+def submit_currentuser():
+    """查询用户角色：第一个创建的用户为管理员"""
+    username = request.args.get("username", "")
+    if not username.strip():
+        return error("缺少username参数", 400)
+    try:
+        return success({
+            "username": username.strip(),
+            "isAdmin": fun_user.is_admin(username),
+            "admin": fun_user.get_admin_username(),
+        })
+    except Exception as e:
+        logger.error(f"[currentUser] 异常错误: {str(e)}", exc_info=True)
+        return error("获取用户角色失败", 500, msg=str(e))
+
+
 @user_bp.route("/getUserData", methods=["GET"])
 def submit_getuserdata():
     """获取该用户的完整数据（历史记录 + 个性化设置）"""

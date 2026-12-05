@@ -6,6 +6,7 @@ from flask import Blueprint, request
 from crawler.get_info import get_info_list
 from crawler.get_rsslink import get_rss_link
 from crawler.get_subgroupinfo import get_subgroup_info
+from utils import fun_proxy
 from utils.fun_config import get_search_config
 from utils.fun_response import success, error
 
@@ -21,9 +22,10 @@ def submit_info():
         search_config = get_search_config()
 
         logger.info(f"[searchAllInfo] 开始搜索番剧: {banguminame}")
-        logger.info(f"[searchAllInfo] 代理设置 - 已启用: {search_config.get('proxy_enabled')}, "
-                    f"协议: {search_config.get('proxy_protocol')}, "
-                    f"主机: {search_config.get('proxy_host')}, 端口: {search_config.get('proxy_port')}")
+        proxy_config = fun_proxy.get_proxy_config()
+        logger.info(f"[searchAllInfo] 代理设置 - 已启用: {proxy_config.get('enabled')}, "
+                    f"协议: {proxy_config.get('protocol')}, "
+                    f"主机: {proxy_config.get('host')}, 端口: {proxy_config.get('port')}")
 
         try:
             result = get_info_list(banguminame=banguminame)
@@ -73,13 +75,18 @@ def submit_subgroupinfo():
 @search_bp.route("/addRssLink", methods=["GET", "POST"])
 def submit_addrsslink():
     if request.method == "POST":
-        data = request.json
+        data = request.json or {}
         bangumiId = data.get("bangumiId")
         subgroupId = data.get("subgroupId")
-        result = get_rss_link(bangumiId=bangumiId, subgroupid=subgroupId)
-        if result.status_code == 200:
+        try:
+            # add_feed 返回订阅信息字典；订阅已存在等情况抛 ValueError
+            get_rss_link(bangumiId=bangumiId, subgroupid=subgroupId)
             return success(None)
-        return error("添加RSS订阅失败", result.status_code or 500, msg=result.text)
+        except ValueError as e:
+            return error("添加RSS订阅失败", 400, msg=str(e))
+        except Exception as e:
+            logger.error(f"[addRssLink] 添加订阅失败: {e}", exc_info=True)
+            return error("添加RSS订阅失败", 500, msg=str(e))
 
     elif request.method == "GET":
         return error("请使用 POST 方法提交数据", 400)

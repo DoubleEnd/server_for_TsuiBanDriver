@@ -4,7 +4,8 @@ import time
 
 from flask import Blueprint, request, jsonify
 
-from utils import fun_request, fun_restart
+from utils import fun_proxy, fun_restart
+from utils import downloader as fun_downloader
 from utils.fun_config import (
     update_used_rule, request_rule_msg, get_rule_config, get_rule_info,
     add_edit_rule, delete_rule, get_search_config, save_search_config,
@@ -102,6 +103,32 @@ def submit_savesearchconfig():
         return error("请求方法不被允许", 405)
 
 
+# ============ 代理设置 ============
+
+@config_bp.route("/getProxyConfig", methods=["GET"])
+def submit_getproxyconfig():
+    if request.method == "GET":
+        return success(fun_proxy.get_proxy_config())
+    return error("请求方法不被允许", 405)
+
+
+@config_bp.route("/saveProxyConfig", methods=["POST"])
+def submit_saveproxyconfig():
+    if request.method == "POST":
+        try:
+            config = fun_proxy.save_proxy_config(request.json or {})
+            # BT 代理开关变更后热更新内置下载器会话
+            try:
+                fun_downloader.apply_config()
+            except Exception as e:
+                logger.warning(f"[saveProxyConfig] 应用下载器代理设置失败: {e}")
+            return success(config)
+        except Exception as e:
+            logger.error(f"[saveProxyConfig] 保存失败: {str(e)}", exc_info=True)
+            return error("保存代理设置失败", 500, msg=str(e))
+    return error("请求方法不被允许", 405)
+
+
 # ============ 代理测试 ============
 
 @config_bp.route("/testProxy", methods=["POST"])
@@ -154,24 +181,12 @@ def submit_geturlconfig():
         return error("获取URL配置失败", 500, msg=str(e))
 
 
-@config_bp.route("/getBackendStatus", methods=["GET"])
-def submit_getbackendstatus():
-    """后端能力状态：是否已绑定 qBittorrent，未绑定时前端隐藏订阅/下载相关功能"""
-    try:
-        config = get_url_config_all()
-        return success({"qBittorrent": bool(config.get("qBittorrent_enabled"))})
-    except Exception as e:
-        logger.error(f"[getBackendStatus] 异常错误: {str(e)}", exc_info=True)
-        return error("获取后端状态失败", 500, msg=str(e))
-
-
 @config_bp.route("/saveUrlConfig", methods=["POST"])
 def submit_saveurlconfig():
     if request.method == "POST":
         try:
             data = request.json
             if save_url_config(data):
-                fun_request.clear_qb_cookie_cache()
                 logger.info(f"[saveUrlConfig] 成功保存URL配置")
                 return success()
             else:
@@ -210,46 +225,6 @@ def submit_savescanconfig():
             return error("保存扫描配置失败", 500, msg=str(e))
     else:
         return error("请求方法不被允许", 405)
-
-
-# ============ 后端连接测试 ============
-
-@config_bp.route("/testBackendConnection", methods=["POST"])
-def test_backend_connection():
-    if request.method == "POST":
-        try:
-            data = request.json
-            service_type = data.get('type')
-
-            if service_type == 'qBittorrent':
-                host = data.get('host', '')
-                port = data.get('port', '')
-                username = data.get('username', 'admin')
-                password = data.get('password', '123456')
-                if not host or not port:
-                    return error("缺少必要参数", 400)
-
-                import requests
-                try:
-                    response = requests.post(
-                        f"http://{host}:{port}/api/v2/auth/login",
-                        data={'username': username, 'password': password},
-                        timeout=10
-                    )
-                    if response.status_code == 200 and response.text == 'Ok.':
-                        logger.info(f"[testBackendConnection] qBittorrent 连接测试成功: {host}:{port}")
-                        return success(None, msg="连接成功")
-                    else:
-                        return error("qBittorrent登录失败", 500, msg="请检查用户名和密码")
-                except requests.exceptions.RequestException as e:
-                    return error("连接失败", 500, msg=str(e))
-
-            else:
-                return error("未知的服务类型", 400)
-
-        except Exception as e:
-            logger.error(f"[testBackendConnection] 异常错误: {str(e)}", exc_info=True)
-            return error("测试连接失败", 500, msg=str(e))
 
 
 # ============ 后端重启 ============

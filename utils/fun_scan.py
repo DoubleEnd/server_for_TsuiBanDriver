@@ -98,15 +98,33 @@ def _is_blacklisted(patterns, full_path, name):
     return False
 
 
-def _scan_root(root, blacklist):
-    """遍历单个扫描目录，返回命中的视频文件列表与命中黑名单跳过的数量"""
+def _downloading_paths():
+    """正在下载的未完成文件集合：由内置下载器按种子文件列表提供
+
+    只跳过单个文件，不跳过所在目录，避免批量下载时误伤同目录下已完成的剧集。
+    """
+    try:
+        from utils.downloader import incomplete_paths
+        return incomplete_paths()
+    except Exception as e:
+        logger.warning(f"[scan] 获取未完成下载文件失败，本次不做下载过滤: {e}")
+        return set()
+
+
+def _scan_root(root, blacklist, downloading):
+    """遍历单个扫描目录，返回视频文件列表、黑名单跳过数与未完成下载跳过数"""
     files = []
     skipped = 0
+    skipped_downloading = 0
     for current_dir, _dir_names, file_names in os.walk(root):
         for name in sorted(file_names):
             if os.path.splitext(name)[1].lower() not in _VIDEO_EXTS:
                 continue
             full_path = os.path.join(current_dir, name)
+            if downloading and os.path.normcase(os.path.abspath(full_path)) in downloading:
+                skipped_downloading += 1
+                logger.info(f"[scan] 文件正在下载，跳过: {full_path}")
+                continue
             if _is_blacklisted(blacklist, full_path, name):
                 skipped += 1
                 logger.info(f"[scan] 命中黑名单，跳过: {full_path}")
@@ -122,7 +140,7 @@ def _scan_root(root, blacklist):
                 "size": stat.st_size,
                 "mtime": int(stat.st_mtime),
             })
-    return files, skipped
+    return files, skipped, skipped_downloading
 
 
 def _series_of(root, file_path):
@@ -278,14 +296,22 @@ def scan_library(mode="full"):
 
     try:
         total_skipped = 0
+        total_downloading = 0
         collected = []
+        downloading = _downloading_paths()
+        if downloading:
+            logger.info(f"[scan] 正在下载的未完成文件 {len(downloading)} 个，扫描时跳过")
         for root in scan_paths:
             if not os.path.isdir(root):
                 logger.warning(f"[scan] 扫描目录不存在，已跳过: {root}")
                 continue
-            files, skipped = _scan_root(root, blacklist)
+            files, skipped, skipped_downloading = _scan_root(root, blacklist, downloading)
             total_skipped += skipped
-            logger.info(f"[scan] 目录 {root} 扫描到 {len(files)} 个视频文件，黑名单跳过 {skipped} 个")
+            total_downloading += skipped_downloading
+            logger.info(
+                f"[scan] 目录 {root} 扫描到 {len(files)} 个视频文件，"
+                f"黑名单跳过 {skipped} 个，未完成下载跳过 {skipped_downloading} 个"
+            )
             for item in files:
                 collected.append((root, item))
 
@@ -383,6 +409,7 @@ def scan_library(mode="full"):
             "total_files": total_files,
             "total_series": len(series),
             "skipped": total_skipped,
+            "skipped_downloading": total_downloading,
             "unmatched": unmatched,
             "identified": identified,
             "elapsed": elapsed,

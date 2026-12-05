@@ -119,8 +119,6 @@ def _command_version(command):
 
 def log_startup_info():
     """启动自检：打印本机环境与后端关键状态，便于排查环境问题"""
-    from utils.fun_config import get_url_config_all
-
     base = get_base_path()
     frozen = getattr(sys, "frozen", False)
 
@@ -151,12 +149,15 @@ def log_startup_info():
         lines.append("配置文件   : 目录不可读")
 
     try:
-        url_config = get_url_config_all()
-        base_url = f"http://{url_config['qBittorrent_host']}:{url_config['qBittorrent_port']}/api/v2/"
-        bound = "已绑定" if url_config.get("qBittorrent_enabled") else "未绑定"
-        lines.append(f"qBittorrent: {base_url}（{bound}）")
+        from utils import downloader
+
+        downloader_status = downloader.status()
+        provider = downloader_status.get("provider")
+        label = "外部 qBittorrent" if provider == "qbittorrent" else "内置下载器"
+        version = downloader_status.get("version") or "-"
+        lines.append(f"下载器     : {label}（{version}）")
     except Exception as e:
-        lines.append(f"URL 配置   : 读取失败（{e}）")
+        lines.append(f"下载器     : 读取失败（{e}）")
 
     lines.append(f"日志文件   : {_live_log_file or '-'}")
     lines.append(f"缓存目录   : {os.path.join(base, 'cache')}")

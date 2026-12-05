@@ -14,6 +14,8 @@ _DATA_DIR_NAME = "data"
 _USERS_DIR_NAME = "users"
 # 旧版单文件用户数据（data/users.json），首次运行自动拆分到用户目录
 _LEGACY_FILE_NAME = "users.json"
+# 用户注册表：记录管理员与用户创建顺序（data/user_roles.json）
+_ROLES_FILE_NAME = "user_roles.json"
 
 # 目录名里不允许出现的字符（Windows 限制与控制字符），统一替换为下划线
 _ILLEGAL_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -22,6 +24,9 @@ _ILLEGAL_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 # 因此按用户在进程内串行；后端目前是 Flask 自带服务器的多线程单进程模型，进程内锁足够
 _history_locks = {}
 _history_locks_guard = threading.Lock()
+
+# 用户注册表同样是读-改-写，需串行保护
+_roles_lock = threading.RLock()
 
 
 def _history_lock(name):
@@ -113,6 +118,104 @@ def primary_username():
     return ""
 
 
+def _roles_path():
+    return os.path.join(get_base_path(), _DATA_DIR_NAME, _ROLES_FILE_NAME)
+
+
+def _load_roles():
+    """读取用户注册表，结构 {admin: 用户名, users: {用户名: {created_at}}}"""
+    path = _roles_path()
+    data = load_json_safe(path) if os.path.isfile(path) else None
+    if not isinstance(data, dict):
+        data = {}
+    users = data.get("users")
+    if not isinstance(users, dict):
+        users = {}
+    return {"admin": str(data.get("admin") or ""), "users": users}
+
+
+def _save_roles(data):
+    return save_json_safe(_roles_path(), data)
+
+
+def _user_dir_names():
+    """已有用户目录名，按创建时间升序（Windows 的 getctime 即创建时间）"""
+    root = get_users_dir()
+    try:
+        names = [name for name in os.listdir(root) if os.path.isdir(os.path.join(root, name))]
+    except OSError:
+        return []
+
+    def _created(name):
+        try:
+            return os.path.getctime(os.path.join(root, name))
+        except OSError:
+            return float("inf")
+
+    return sorted(names, key=_created)
+
+
+def _guess_admin():
+    """首次升级到角色体系时推断管理员：优先旧版主账号，其次最早创建的用户目录"""
+    legacy = _dir_name(primary_username())
+    if legacy:
+        return legacy
+    names = _user_dir_names()
+    return names[0] if names else ""
+
+
+def _ensure_roles():
+    """确保注册表存在；仅首次创建或缺少管理员时扫描已有用户目录"""
+    exists = os.path.isfile(_roles_path())
+    data = _load_roles()
+    changed = not exists
+    if not exists:
+        # 升级到角色体系：把已有用户目录登记进来，并推断管理员
+        for name in _user_dir_names():
+            data["users"][name] = {}
+    if not data["admin"]:
+        admin = _guess_admin()
+        if admin:
+            data["admin"] = admin
+            changed = True
+            logger.info(f"[user] 已将 {admin} 识别为管理员")
+    if changed:
+        _save_roles(data)
+    return data
+
+
+def register_user(username):
+    """登记用户；第一个创建的用户自动成为管理员，返回当前管理员名"""
+    name = _dir_name(username)
+    if not name:
+        return ""
+    with _roles_lock:
+        data = _ensure_roles()
+        if name not in data["users"]:
+            data["users"][name] = {
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            }
+            if not data["admin"]:
+                data["admin"] = name
+                logger.info(f"[user] 第一个用户 {name} 已设为管理员")
+            _save_roles(data)
+        return data["admin"]
+
+
+def get_admin_username():
+    """当前管理员用户名（未创建任何用户时为空串）"""
+    with _roles_lock:
+        return _ensure_roles()["admin"]
+
+
+def is_admin(username):
+    """判断指定用户名是否为管理员"""
+    name = _dir_name(username)
+    if not name:
+        return False
+    return get_admin_username() == name
+
+
 def migrate_legacy_users():
     """把旧版单文件用户数据（data/users.json）拆分到 data/users/<username>/
 
@@ -144,6 +247,8 @@ def get_user_data(username):
     name = _normalize_username(username)
     if not name:
         return {"username": "", "history": {}, "settings": {}}
+    # 用户第一次带着用户名访问即视为创建，第一个用户成为管理员
+    register_user(name)
     history = _load_json(name, "history.json")
     settings = _load_json(name, "settings.json")
     return {
@@ -182,6 +287,7 @@ def record_history(username, video_id, position=0, duration=0):
     name = _normalize_username(username)
     if not name or not video_id:
         return None
+    register_user(name)
 
     episode = find_episode_by_file_id(video_id)
     if not episode or not episode.get("AnimeId"):
@@ -215,6 +321,7 @@ def save_user_settings(username, settings):
     name = _normalize_username(username)
     if not name:
         return False
+    register_user(name)
     if not isinstance(settings, dict):
         return False
     return _save_json(name, "settings.json", {str(k): str(v) for k, v in settings.items()})
@@ -238,6 +345,7 @@ def mark_anime_read(username, anime_id):
     anime_id = str(anime_id or "").strip()
     if not name or not anime_id:
         return None
+    register_user(name)
     read_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     # 与历史记录共用同一把用户锁：同样是读-改-写整份文件
     with _history_lock(_dir_name(name)):

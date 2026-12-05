@@ -72,8 +72,8 @@ APP_INFO = [
     { "name": "邮箱", "value": "doubleend@qq.com" },
     { "name": "项目地址", "value": "server_for_TsuiBanDriver", "href": "https://github.com/DoubleEnd/server_for_TsuiBanDriver" },
     { "name": "开源协议", "value": "CC BY-NC 4.0", "href": "https://creativecommons.org/licenses/by-nc/4.0/deed.zh-hans" },
-    { "name": "qbittorrent版本", "value": "", "href":"https://www.fosshub.com/qBittorrent.html"},
-    { "name": "qbittorrentWebApi版本", "value": "", "href":"https://github.com/qbittorrent/wiki/blob/master/WebUI-API-(qBittorrent-5.0).md"}
+    { "name": "下载器版本", "value": "" },
+    { "name": "下载器接口版本", "value": "" }
 ]
 
 def ensure_config_file(file_path, default_config):
@@ -97,16 +97,9 @@ def load_json(file_path):
     return data
 
 def get_url_config():
-    url_config = load_json(url_config_path)
-    if not url_config:
-        url_config = DEFAULT_URL_CONFIG
-
+    """凭证配置：qBittorrent 已迁到 downloader_config.json，这里只保留弹弹play"""
+    url_config = load_json(url_config_path) or DEFAULT_URL_CONFIG
     return {
-        'qBittorrent_BASE_URL': f"http://{url_config['qBittorrent_host']}:{url_config['qBittorrent_port']}/api/v2/",
-        'qBittorrent_host': url_config['qBittorrent_host'],
-        'qBittorrent_port': url_config['qBittorrent_port'],
-        'qBittorrent_username': url_config.get('qBittorrent_username'),
-        'qBittorrent_password': url_config.get('qBittorrent_password'),
         'dandanPlay_app_id': url_config.get('dandanPlay_app_id', ''),
         'dandanPlay_app_secret': url_config.get('dandanPlay_app_secret', '')
     }
@@ -207,53 +200,39 @@ def get_search_config():
     return load_json(search_config_path) or DEFAULT_SEARCH_CONFIG
 
 def get_app_info():
-    # 返回副本，避免调用方（如 /allVersion 回填 qBittorrent 版本）污染内置数据
+    # 返回副本，避免调用方（如 /allVersion 回填下载器版本）污染内置数据
     return copy.deepcopy(APP_INFO)
 
 def save_search_config(data):
-    search_config = {
-        "search_header": data.get("search_header", DEFAULT_SEARCH_CONFIG["search_header"]),
-        "proxy_enabled": data.get("proxy_enabled", DEFAULT_SEARCH_CONFIG["proxy_enabled"]),
-        "proxy_protocol": data.get("proxy_protocol", DEFAULT_SEARCH_CONFIG["proxy_protocol"]),
-        "proxy_host": data.get("proxy_host", DEFAULT_SEARCH_CONFIG["proxy_host"]),
-        "proxy_port": data.get("proxy_port", DEFAULT_SEARCH_CONFIG["proxy_port"])
-    }
+    # 代理已迁移到独立的代理设置；这里保留旧字段，仅更新搜索头
+    search_config = dict(get_search_config())
+    if "search_header" in data:
+        search_config["search_header"] = data.get("search_header")
+    for key, default in DEFAULT_SEARCH_CONFIG.items():
+        search_config.setdefault(key, default)
     save_json_safe(search_config_path, search_config)
     return True
 
 def get_url_config_all():
-    url_config = load_json(url_config_path)
-    if not url_config:
-        url_config = DEFAULT_URL_CONFIG
+    """凭证配置（不含密钥）：qBittorrent 已迁移到下载器配置"""
+    url_config = load_json(url_config_path) or DEFAULT_URL_CONFIG
     return {
-        "qBittorrent_host": url_config.get("qBittorrent_host"),
-        "qBittorrent_port": url_config.get("qBittorrent_port"),
-        "qBittorrent_username": url_config.get("qBittorrent_username"),
-        "qBittorrent_password": url_config.get("qBittorrent_password"),
-        "qBittorrent_enabled": bool(url_config.get("qBittorrent_enabled", False)),
         "dandanPlay_app_id": url_config.get("dandanPlay_app_id", ""),
         # 密钥不下发给前端，只告知是否已配置
         "dandanPlay_has_secret": bool(url_config.get("dandanPlay_app_secret", ""))
     }
 
 def save_url_config(data):
-    """保存 URL/凭证配置：未传入的字段保留原值，避免只改一项时其他项被重置"""
+    """保存凭证配置：未传入的字段保留原值，旧的 qBittorrent 字段原样保留以便迁移"""
     existing = load_json(url_config_path) or {}
 
-    def pick(key):
-        if key in data:
-            return data[key]
-        return existing.get(key, DEFAULT_URL_CONFIG.get(key))
-
-    url_config = {
-        "qBittorrent_host": pick("qBittorrent_host"),
-        "qBittorrent_port": pick("qBittorrent_port"),
-        "qBittorrent_username": pick("qBittorrent_username"),
-        "qBittorrent_password": pick("qBittorrent_password"),
-        "qBittorrent_enabled": bool(pick("qBittorrent_enabled")),
-        "dandanPlay_app_id": str(pick("dandanPlay_app_id") or ""),
-        "dandanPlay_app_secret": str(pick("dandanPlay_app_secret") or "")
-    }
+    url_config = dict(existing)
+    if "dandanPlay_app_id" in data:
+        url_config["dandanPlay_app_id"] = str(data.get("dandanPlay_app_id") or "")
+    if "dandanPlay_app_secret" in data:
+        url_config["dandanPlay_app_secret"] = str(data.get("dandanPlay_app_secret") or "")
+    for key, default in DEFAULT_URL_CONFIG.items():
+        url_config.setdefault(key, default)
     save_json_safe(url_config_path, url_config)
     return True
 
