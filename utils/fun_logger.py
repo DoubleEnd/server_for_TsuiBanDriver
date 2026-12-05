@@ -1,4 +1,4 @@
-# 日志初始化与归档：实时输出到控制台和 logs/backend.log，关闭时归档到 logs/archive/
+# 日志初始化与归档：实时输出到控制台和 logs/backend.log，关闭时归档到 logs/
 import logging
 import os
 import platform
@@ -13,7 +13,6 @@ logger = logging.getLogger(__name__)
 
 LOG_DIR_NAME = "logs"
 LIVE_LOG_NAME = "backend.log"
-ARCHIVE_DIR_NAME = "archive"
 
 _live_log_file = None
 _archived = False
@@ -26,15 +25,14 @@ def _log_dir():
 
 
 def _archive_file(src):
-    """把日志文件移到 logs/archive/backend_时间戳.log，返回归档路径"""
-    archive_dir = os.path.join(os.path.dirname(src), ARCHIVE_DIR_NAME)
-    os.makedirs(archive_dir, exist_ok=True)
+    """把日志文件移到同目录下的 backend_时间戳.log，返回归档路径"""
+    log_dir = os.path.dirname(src)
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    target = os.path.join(archive_dir, f"backend_{stamp}.log")
+    target = os.path.join(log_dir, f"backend_{stamp}.log")
     index = 1
     while os.path.exists(target):
-        target = os.path.join(archive_dir, f"backend_{stamp}_{index}.log")
+        target = os.path.join(log_dir, f"backend_{stamp}_{index}.log")
         index += 1
 
     os.replace(src, target)
@@ -71,6 +69,9 @@ def setup_logging():
     file_handler = logging.FileHandler(live_file, encoding="utf-8")
     file_handler.setFormatter(formatter)
     root.addHandler(file_handler)
+
+    # 屏蔽 werkzeug 的逐请求访问日志：前端轮询 /aiChatEvents 时会瞬间刷屏
+    logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
     _live_log_file = live_file
     return live_file

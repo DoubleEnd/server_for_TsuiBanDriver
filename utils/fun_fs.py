@@ -88,36 +88,55 @@ def _is_system_entry(entry):
         return False
 
 
-def list_dir(path):
-    """列出目录下的子文件夹与所在磁盘容量"""
+# 可选列出文件时的数量上限，避免大目录撑爆响应
+_MAX_LIST_FILES = 200
+
+
+def list_dir(path, include_files=False):
+    """列出目录下的子文件夹（可选包含文件）与所在磁盘容量"""
     target = _normalize(path)
     if not os.path.isdir(target):
         raise FileNotFoundError(target)
 
     dirs = []
+    files = []
+    files_truncated = False
     with os.scandir(target) as entries:
         for entry in entries:
             try:
-                if not entry.is_dir():
-                    continue
-                # 文件选择只展示普通目录，隐藏系统/隐藏目录
+                # 隐藏系统/隐藏目录与文件
                 if _is_system_entry(entry):
                     continue
-                dirs.append({"name": entry.name, "path": entry.path})
+                if entry.is_dir():
+                    dirs.append({"name": entry.name, "path": entry.path})
+                elif include_files:
+                    if len(files) >= _MAX_LIST_FILES:
+                        files_truncated = True
+                        continue
+                    try:
+                        size = entry.stat().st_size
+                    except OSError:
+                        size = 0
+                    files.append({"name": entry.name, "size": size})
             except OSError:
                 continue
     dirs.sort(key=lambda item: item["name"].lower())
+    files.sort(key=lambda item: item["name"].lower())
 
     parent = os.path.dirname(target)
     if os.path.normcase(parent) == os.path.normcase(target):
         parent = None
 
-    return {
+    result = {
         "path": target,
         "parent": parent,
         "dirs": dirs,
         "disk": _disk_usage(_drive_root(target)),
     }
+    if include_files:
+        result["files"] = files
+        result["filesTruncated"] = files_truncated
+    return result
 
 
 def create_dir(parent, name):

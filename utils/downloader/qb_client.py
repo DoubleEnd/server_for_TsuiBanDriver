@@ -3,6 +3,8 @@ import hashlib
 import json
 import logging
 import threading
+from datetime import datetime
+from email.utils import parsedate_to_datetime
 
 from utils.downloader import proxy as proxy_helper
 from utils.downloader.config import external_base_url, get_downloader_config
@@ -243,6 +245,27 @@ def set_location(hashes, location):
 
 # ---------- RSS ----------
 
+def _to_timestamp(value):
+    """qB 返回的时间可能是时间戳或 RFC2822/ISO 字符串，统一转成秒级时间戳"""
+    if value is None or value == "":
+        return 0
+    if isinstance(value, (int, float)):
+        return int(value)
+    text = str(value).strip()
+    if not text:
+        return 0
+    if text.isdigit():
+        return int(text)
+    try:
+        return int(parsedate_to_datetime(text).timestamp())
+    except (TypeError, ValueError, OverflowError):
+        pass
+    try:
+        return int(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return 0
+
+
 def _feed_from_qb(name, feed):
     articles = []
     for article in feed.get("articles") or []:
@@ -253,7 +276,7 @@ def _feed_from_qb(name, feed):
                 f"{title}|{download_url}".encode("utf-8")).hexdigest()[:16],
             "title": title,
             "downloadUrl": download_url,
-            "publishedAt": int(article.get("pubDate") or 0),
+            "publishedAt": _to_timestamp(article.get("pubDate")),
             "read": bool(article.get("isRead")),
         })
     articles.sort(key=lambda item: item["publishedAt"], reverse=True)
@@ -262,7 +285,7 @@ def _feed_from_qb(name, feed):
         "name": name,
         "url": feed.get("url") or "",
         "addedAt": 0,
-        "lastFetchAt": int(feed.get("lastBuildDate") or 0),
+        "lastFetchAt": _to_timestamp(feed.get("lastBuildDate")),
         "error": "抓取失败" if feed.get("hasError") else "",
         "unread": sum(1 for article in articles if not article["read"]),
         "articles": articles,
@@ -388,25 +411,16 @@ def remove_rule(name):
 
 
 def rule_matches(rule):
-    """qB 只返回「订阅名 -> 标题列表」，这里平铺成文章列表"""
+    """用与内置下载器相同的规则引擎匹配 qB 订阅文章
+
+    qB 的 rss/matchingArticles 只返回标题且依赖已保存的规则，无法反映表单中
+    尚未保存的条件，也没有可下载地址；这里直接对 qB 返回的订阅文章做本地匹配。
+    """
+    from utils.downloader import rules as rules_engine
+
     try:
-        data = _request("GET", "rss/matchingArticles", params={"ruleName": rule.get("name", "")}).json() or {}
-    except RuntimeError:
+        feeds = list_feeds(with_data=True)
+    except Exception as e:
+        logger.warning(f"[qb] 获取订阅文章失败: {e}")
         return []
-    feeds = {feed["name"]: feed for feed in list_feeds(with_data=False)}
-    selected = set(rule.get("feedIds") or [])
-    result = []
-    for name, titles in data.items():
-        feed = feeds.get(name)
-        if selected and (feed is None or feed["id"] not in selected):
-            continue
-        for title in titles or []:
-            result.append({
-                "id": hashlib.md5(str(title).encode("utf-8")).hexdigest()[:16],
-                "title": title,
-                "downloadUrl": "",
-                "feedId": feed["id"] if feed else "",
-                "feedName": name,
-                "publishedAt": 0,
-            })
-    return result
+    return rules_engine.match_articles(rule, feeds)

@@ -1,12 +1,149 @@
 import json
 import logging
+import time
 
 import requests
 
-from utils import fun_proxy
+from utils import fun_aiProviders, fun_proxy
 from utils.fun_config import get_ai_chat_config
 
 logger = logging.getLogger(__name__)
+
+# AI 请求失败重试：最多尝试 5 次（含首次），可重试错误按指数退避
+AI_MAX_ATTEMPTS = 5
+AI_RETRY_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
+
+
+class AIRequestError(Exception):
+    """AI 请求重试后仍失败，异常信息可直接展示给用户"""
+
+
+def _extract_error_detail(resp):
+    """从服务商错误响应中提取可读信息，兼容 OpenAI 与 Gemini 的返回结构"""
+    payload = None
+    try:
+        payload = resp.json()
+    except Exception:
+        payload = None
+
+    text = ""
+    if isinstance(payload, dict):
+        err = payload.get("error")
+        if isinstance(err, dict):
+            text = str(err.get("message") or err.get("status") or "")
+        elif isinstance(err, str):
+            text = err
+        elif payload.get("message"):
+            text = str(payload.get("message"))
+    elif isinstance(payload, list) and payload and isinstance(payload[0], dict):
+        err = payload[0].get("error")
+        if isinstance(err, dict):
+            text = str(err.get("message") or err.get("status") or "")
+        elif isinstance(err, str):
+            text = err
+
+    if not text:
+        try:
+            text = (resp.text or "").strip()
+        except Exception:
+            text = ""
+    # 压缩空白并截断，避免把整段 HTML/JSON 塞进界面
+    text = " ".join(text.split())
+    return text[:400] or "无详细错误信息"
+
+
+def _retry_delay(resp, attempt):
+    """优先使用服务端 Retry-After，否则指数退避，最长 10 秒"""
+    if resp is not None:
+        retry_after = resp.headers.get("Retry-After")
+        if retry_after:
+            try:
+                return max(1, min(int(float(retry_after)), 10))
+            except (TypeError, ValueError):
+                pass
+    return min(2 ** (attempt - 1), 8)
+
+
+def _sleep_with_cancel(delay, cancel_event):
+    """带取消检查的等待：用户点停止后能立刻退出，而不是卡在退避里"""
+    end = time.time() + delay
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        remaining = end - time.time()
+        if remaining <= 0:
+            return True
+        time.sleep(min(0.2, remaining))
+
+
+def _post_chat_stream(chat_url, headers, payload, cancel_event=None):
+    """发起流式对话请求；限流、服务端异常、网络异常自动重试。
+
+    生成器产出:
+        {"type": "retry", "content": str} 重试提示（调用方可直接转发给前端）
+        {"type": "_response", "response": resp} 请求成功的响应
+    用户取消时直接结束；重试用尽则抛出 AIRequestError。
+    """
+    last_error = ""
+    attempts = 0
+    for attempt in range(1, AI_MAX_ATTEMPTS + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        attempts = attempt
+        try:
+            # 连接超时 10s，读取超时 60s：代理或服务端无响应时不会长时间卡住
+            resp = requests.post(
+                chat_url,
+                headers=headers,
+                json=payload,
+                stream=True,
+                timeout=(10, 60),
+                proxies=fun_proxy.request_proxies("ai"),
+            )
+            # 未声明 charset 的响应统一按 UTF-8 读取，避免错误日志与正文乱码
+            resp.encoding = "utf-8"
+        except requests.exceptions.RequestException as e:
+            last_error = f"网络请求异常：{type(e).__name__}: {e}"
+            if attempt >= AI_MAX_ATTEMPTS:
+                break
+            delay = _retry_delay(None, attempt)
+            logger.warning(
+                f"[aiChat] {last_error}（第 {attempt}/{AI_MAX_ATTEMPTS} 次），{delay}s 后重试"
+            )
+            yield {
+                "type": "retry",
+                "content": f"AI 请求失败（{type(e).__name__}），{delay} 秒后重试（{attempt}/{AI_MAX_ATTEMPTS}）",
+            }
+            if not _sleep_with_cancel(delay, cancel_event):
+                return
+            continue
+
+        if resp.status_code == 200:
+            yield {"type": "_response", "response": resp}
+            return
+
+        detail = _extract_error_detail(resp)
+        last_error = f"HTTP {resp.status_code} - {detail}"
+        retryable = resp.status_code in AI_RETRY_STATUS
+        delay = _retry_delay(resp, attempt)
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+        if not retryable or attempt >= AI_MAX_ATTEMPTS:
+            break
+        logger.warning(
+            f"[aiChat] {last_error}（第 {attempt}/{AI_MAX_ATTEMPTS} 次），{delay}s 后重试"
+        )
+        yield {
+            "type": "retry",
+            "content": f"AI 请求失败（HTTP {resp.status_code}），{delay} 秒后重试（{attempt}/{AI_MAX_ATTEMPTS}）",
+        }
+        if not _sleep_with_cancel(delay, cancel_event):
+            return
+
+    raise AIRequestError(f"{last_error}（已尝试 {attempts} 次）")
 
 # 单个工具返回给 AI 的 RSS 条目标题上限，避免多轮搜索把上下文撑爆
 MAX_RSS_TITLES = 60
@@ -272,6 +409,86 @@ TOOLS = [
                 "required": ["rule_name"]
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_disk_roots",
+            "description": (
+                "【磁盘容量】列出运行本软件的机器上所有磁盘/挂载点及其容量"
+                "（总容量、已用、可用、使用率）。要决定下载保存到哪个盘时先调用本工具，"
+                "优先选择剩余空间充足的磁盘。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_local_directory",
+            "description": (
+                "【浏览本地目录】列出指定目录下的子文件夹与所在磁盘容量，路径需为部署机上的真实路径。"
+                "includeFiles 为 true 时同时列出文件（含大小），可用于确认目录是否已存在、"
+                "或检查是否已经下载过同名内容。只输入盘符（如 D:）也可正常读取该盘根目录。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "要查看的目录路径，例如 D:\\ 或 D:\\Downloads\\番剧"
+                    },
+                    "includeFiles": {
+                        "type": "boolean",
+                        "description": "是否同时列出文件，默认 false"
+                    }
+                },
+                "required": ["path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_local_directory",
+            "description": (
+                "【新建目录】在指定父目录下新建文件夹，用于下载前准备好保存目录。"
+                "父目录必须已存在；文件夹已存在时会提示。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "parent": {
+                        "type": "string",
+                        "description": "父目录路径，必须已存在，例如 D:\\Downloads\\番剧"
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "要新建的文件夹名称"
+                    }
+                },
+                "required": ["parent", "name"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_downloader_config",
+            "description": (
+                "【下载器设置】查看当前下载器配置：下载器类型、默认保存路径、下载/上传限速、"
+                "是否做种、RSS 刷新间隔。用于了解默认下载位置与限速情况。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
     }
 ]
 
@@ -382,6 +599,72 @@ def _summarize_rss_rules(rules):
         line = f"[{status}] {name} | 必须包含: {must_contain or '无'} | 排除: {must_not or '无'}"
         summaries.append(line)
     return "\n".join(summaries) if summaries else "暂无RSS下载规则"
+
+
+# ---------- 本地文件 / 磁盘辅助函数 ----------
+# 单个目录返回给 AI 的子文件夹 / 文件数量上限
+MAX_DIR_ITEMS = 60
+MAX_DIR_FILES = 80
+
+
+def _format_bytes(value):
+    """把字节数格式化为便于阅读的容量文本"""
+    try:
+        size = float(value)
+    except (TypeError, ValueError):
+        return "未知"
+    units = ("B", "KB", "MB", "GB", "TB", "PB")
+    index = 0
+    while size >= 1024 and index < len(units) - 1:
+        size /= 1024
+        index += 1
+    if index == 0:
+        return f"{int(size)}B"
+    return f"{size:.1f}{units[index]}"
+
+
+def _summarize_roots(roots):
+    """汇总各磁盘/挂载点的容量"""
+    if not roots:
+        return "未检测到可用的磁盘或挂载点"
+    lines = [f"磁盘数量: {len(roots)}"]
+    for root in roots:
+        disk = root.get("disk") or {}
+        lines.append(
+            f"- {root.get('name', '')} | 路径: {root.get('path', '')}"
+            f" | 总容量: {_format_bytes(disk.get('total'))}"
+            f" | 已用: {_format_bytes(disk.get('used'))}"
+            f" | 可用: {_format_bytes(disk.get('free'))}"
+            f" | 使用率: {disk.get('percent', 0)}%"
+        )
+    return "\n".join(lines)
+
+
+def _summarize_dir(result):
+    """汇总目录结构（子文件夹、可选文件、所在磁盘容量）"""
+    disk = result.get("disk") or {}
+    lines = [
+        f"目录: {result.get('path', '')}",
+        f"所在磁盘: 总容量 {_format_bytes(disk.get('total'))}"
+        f" | 可用 {_format_bytes(disk.get('free'))}"
+        f" | 使用率 {disk.get('percent', 0)}%",
+    ]
+
+    dirs = result.get("dirs") or []
+    lines.append(f"子文件夹数: {len(dirs)}")
+    for item in dirs[:MAX_DIR_ITEMS]:
+        lines.append(f"- {item.get('name', '')}")
+    if len(dirs) > MAX_DIR_ITEMS:
+        lines.append(f"...（其余 {len(dirs) - MAX_DIR_ITEMS} 个子文件夹已省略）")
+
+    files = result.get("files")
+    if files is not None:
+        lines.append(f"文件数: {len(files)}")
+        for item in files[:MAX_DIR_FILES]:
+            lines.append(f"- {item.get('name', '')} | {_format_bytes(item.get('size'))}")
+        if len(files) > MAX_DIR_FILES:
+            lines.append(f"...（其余 {len(files) - MAX_DIR_FILES} 个文件已省略）")
+    return "\n".join(lines)
 
 
 def _execute_tool(name, arguments):
@@ -545,6 +828,72 @@ def _execute_tool(name, arguments):
                 return f"已切换到搜索规则: {rule_name}", None, {"message": f"已切换到搜索规则: {rule_name}"}
             return f"切换规则失败", None, {"message": "切换规则失败"}
 
+        # ---------- 本地文件 / 磁盘工具 ----------
+        elif name == "list_disk_roots":
+            from utils import fun_fs
+            try:
+                roots = fun_fs.list_roots()
+            except Exception as e:
+                return f"读取磁盘列表失败: {e}", None, {"message": f"读取磁盘列表失败: {e}"}
+            ai_text = _summarize_roots(roots)
+            return ai_text, None, {"message": ai_text}
+
+        elif name == "list_local_directory":
+            from utils import fun_fs
+            path = str(arguments.get("path") or "").strip()
+            if not path:
+                return ("请提供要查看的目录路径，可先用 list_disk_roots 获取各盘符根路径",
+                        None, {"message": "请提供要查看的目录路径"})
+            try:
+                result = fun_fs.list_dir(
+                    path, include_files=bool(arguments.get("includeFiles", False)))
+            except FileNotFoundError:
+                return f"目录不存在: {path}", None, {"message": f"目录不存在: {path}"}
+            except PermissionError:
+                return f"没有访问权限: {path}", None, {"message": f"没有访问权限: {path}"}
+            except OSError as e:
+                return f"读取目录失败: {e}", None, {"message": f"读取目录失败: {e}"}
+            ai_text = _summarize_dir(result)
+            return ai_text, None, {"message": ai_text}
+
+        elif name == "create_local_directory":
+            from utils import fun_fs
+            parent = str(arguments.get("parent") or "").strip()
+            folder = str(arguments.get("name") or "").strip()
+            if not parent or not folder:
+                return "请提供父目录路径与文件夹名称", None, {"message": "请提供父目录路径与文件夹名称"}
+            try:
+                created = fun_fs.create_dir(parent, folder)
+            except FileExistsError:
+                return (f"文件夹已存在: {parent} 下的 {folder}",
+                        None, {"message": f"文件夹已存在: {folder}"})
+            except ValueError as e:
+                return f"新建文件夹失败: {e}", None, {"message": f"新建文件夹失败: {e}"}
+            except FileNotFoundError:
+                return f"父目录不存在: {parent}", None, {"message": f"父目录不存在: {parent}"}
+            except PermissionError:
+                return f"没有访问权限: {parent}", None, {"message": f"没有访问权限: {parent}"}
+            except OSError as e:
+                return f"新建文件夹失败: {e}", None, {"message": f"新建文件夹失败: {e}"}
+            created_path = created.get("path", "")
+            return f"已创建文件夹: {created_path}", None, {"message": f"已创建文件夹: {created_path}"}
+
+        elif name == "get_downloader_config":
+            from utils.downloader.config import get_downloader_config
+            try:
+                config = get_downloader_config()
+            except Exception as e:
+                return f"获取下载器配置失败: {e}", None, {"message": f"获取下载器配置失败: {e}"}
+            ai_text = (
+                f"下载器类型: {config.get('provider', '')}\n"
+                f"默认保存路径: {config.get('save_path', '')}\n"
+                f"下载限速: {config.get('download_limit', 0)} KB/s（0 表示不限速）\n"
+                f"上传限速: {config.get('upload_limit', 0)} KB/s（0 表示不限速）\n"
+                f"做种: {'开启' if config.get('seed_enabled') else '关闭'}\n"
+                f"RSS 刷新间隔: {config.get('rss_refresh_minutes', 0)} 分钟"
+            )
+            return ai_text, None, {"message": ai_text}
+
         else:
             return f"未知工具: {name}", "ErrorCard", {"message": f"未知工具: {name}"}
 
@@ -555,19 +904,31 @@ def _execute_tool(name, arguments):
 
 # ---------- SSE 流解析 ----------
 def _parse_sse_stream(response):
-    """逐行解析 DeepSeek SSE 流，产出 dict 事件。"""
-    for line in response.iter_lines(decode_unicode=True):
-        if not line:
+    """逐行解析 SSE 流，产出 dict 事件。
+
+    统一按 UTF-8 解码：部分服务商（如硅基流动）的流式响应未声明 charset，
+    requests 会退回 ISO-8859-1，导致中文变成乱码。
+    """
+    for raw_line in response.iter_lines(decode_unicode=False):
+        if not raw_line:
             continue
-        if line.startswith("data: "):
-            data_str = line[6:].strip()
-            if data_str == "[DONE]":
-                return
-            try:
-                yield json.loads(data_str)
-            except json.JSONDecodeError:
-                logger.warning(f"[aiChat] SSE 解析失败: {data_str[:200]}")
-                continue
+        try:
+            line = raw_line.decode("utf-8")
+        except UnicodeDecodeError:
+            line = raw_line.decode("utf-8", "replace")
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        data_str = line[5:].strip()
+        if data_str == "[DONE]":
+            return
+        if not data_str:
+            continue
+        try:
+            yield json.loads(data_str)
+        except json.JSONDecodeError:
+            logger.debug(f"[aiChat] 忽略无法解析的 SSE 行: {data_str[:200]}")
+            continue
 
 
 def _aggregate_stream_events(response):
@@ -580,42 +941,60 @@ def _aggregate_stream_events(response):
     tool_calls_accum = {}
 
     for event in _parse_sse_stream(response):
-        choices = event.get("choices", [])
+        choices = event.get("choices") or []
         if not choices:
             continue
 
-        delta = choices[0].get("delta", {})
-        finish_reason = choices[0].get("finish_reason", "")
+        choice = choices[0]
+        delta = choice.get("delta") or choice.get("message") or {}
+        finish_reason = choice.get("finish_reason") or ""
 
-        content = delta.get("content", "")
+        content = delta.get("content") or ""
         if content:
             yield {"type": "reply_chunk", "content": content}
 
-        tc_list = delta.get("tool_calls", [])
-        for tc in tc_list:
-            idx = tc.get("index", 0)
+        for tc in delta.get("tool_calls") or []:
+            idx = tc.get("index")
+            tc_id = tc.get("id")
+            # 部分服务商（如 Gemini）不返回 index：优先按 id 归并，其次续用最后一个调用
+            if idx is None:
+                if tc_id:
+                    idx = next(
+                        (k for k, v in tool_calls_accum.items() if v.get("id") == tc_id),
+                        None,
+                    )
+                    if idx is None:
+                        idx = max(tool_calls_accum) + 1 if tool_calls_accum else 0
+                else:
+                    idx = max(tool_calls_accum) if tool_calls_accum else 0
+
             if idx not in tool_calls_accum:
                 tool_calls_accum[idx] = {
-                    "id": tc.get("id", ""),
+                    "id": tc_id or "",
                     "function": {"name": "", "arguments": ""}
                 }
             acc = tool_calls_accum[idx]
-            if tc.get("id"):
-                acc["id"] = tc["id"]
-            func = tc.get("function", {})
+            if tc_id:
+                acc["id"] = tc_id
+            func = tc.get("function") or {}
             if func.get("name"):
                 acc["function"]["name"] = func["name"]
-            if func.get("arguments"):
-                acc["function"]["arguments"] += func["arguments"]
+            args = func.get("arguments")
+            # 少数服务商直接给对象而不是 JSON 字符串
+            if isinstance(args, dict):
+                args = json.dumps(args, ensure_ascii=False)
+            if args:
+                acc["function"]["arguments"] += args
 
         if finish_reason:
-            if finish_reason == "tool_calls":
-                yield {"type": "_tool_calls_aggregated", "tool_calls": list(tool_calls_accum.values())}
-            elif finish_reason == "stop":
-                pass
-            else:
-                logger.warning(f"[aiChat] 未知 finish_reason: {finish_reason}")
+            if finish_reason not in ("stop", "length", "content_filter", "tool_calls"):
+                logger.debug(f"[aiChat] 未识别的 finish_reason: {finish_reason}")
             break
+
+    # Gemini 等部分服务商在工具调用时返回 stop 或直接 [DONE]，
+    # 不能依赖 finish_reason 判断，只要聚合到工具调用就产出，避免调用被丢弃
+    if tool_calls_accum:
+        yield {"type": "_tool_calls_aggregated", "tool_calls": list(tool_calls_accum.values())}
 
 
 # ---------- AI 系统描述 ----------
@@ -643,6 +1022,14 @@ SYSTEM_PROMPT = (
     "只写番剧名作为关键词会同时订阅到多个字幕组、同一集重复下载，因此订阅关键词必须带上"
     "字幕组、分辨率、语言等限定词；如果用户没有指定，先询问用户或根据搜索结果显示的常见版本给出建议。\n"
     "\n"
+    "【下载保存位置，必须用工具判断】\n"
+    "需要决定下载/订阅保存到哪个目录时，按以下顺序操作，禁止凭空编造路径：\n"
+    "1. 先调用 list_disk_roots 查看各盘符的剩余空间，优先选择可用空间充足的磁盘；\n"
+    "2. 再用 list_local_directory 浏览候选目录结构，需要确认是否已下载过同名内容时把 includeFiles 设为 true；\n"
+    "3. 目标文件夹不存在时用 create_local_directory 创建（父目录必须已存在）；\n"
+    "4. 最终把确认后的路径用于 add_download_task 的 savepath，或 set_rss_download_rule 的 savePath。\n"
+    "get_downloader_config 可查看当前默认保存路径与限速，用户未指定位置时以其默认保存路径为基准。\n"
+    "\n"
     "【其他工具】\n"
     "- get_subgroup_info：查看某番剧在某 RSS 站点上的字幕组（bangumi_id 取自 search_rss_bangumi）\n"
     "- add_rss_subscription：添加一个已知的 RSS 链接\n"
@@ -654,6 +1041,10 @@ SYSTEM_PROMPT = (
     "- add_download_task：添加磁力/种子下载任务\n"
     "- get_download_status：查看下载进度\n"
     "- match_download_rule：切换使用的 RSS 站点\n"
+    "- list_disk_roots：查看各盘符容量与可用空间\n"
+    "- list_local_directory：浏览本地目录结构（可选含文件），并显示所在磁盘容量\n"
+    "- create_local_directory：在已存在的父目录下新建文件夹\n"
+    "- get_downloader_config：查看下载器类型、默认保存路径与限速设置\n"
     "删除类工具属于不可逆操作：必须先查询并确认要删除的对象名称，向用户说明后获得确认才能调用。\n"
     "\n"
     "涉及番剧、订阅、下载的问题必须先用工具查询，不要凭记忆编造结果；"
@@ -679,10 +1070,12 @@ def _sanitize_context(messages):
 
 
 # ---------- 核心对话逻辑 ----------
-def chat(message, conversation_id=None, username=""):
-    """返回生成器，逐个产出 SSE 事件。
+def chat(message, conversation_id=None, username="", provider=None, model=None, cancel_event=None):
+    """返回生成器，逐个产出事件。
     conversation_id: 对话 ID，传 None 表示新对话（后端自动创建）。
     username: 账号名，对话内容按账号分开存储。
+    provider/model: 指定本轮使用的服务商与模型，未指定时使用当前配置。
+    cancel_event: 后端任务停止事件，重试等待期间可被中断。
     每个轮次结束（正常完成、工具轮次超限、请求出错、用户中断）都会保存已产生的上下文
     （含 tool_calls / tool 结果），下次继续对话时 AI 无需重复调用工具。
     """
@@ -696,13 +1089,31 @@ def chat(message, conversation_id=None, username=""):
         return
 
     config = _get_chat_config()
-    api_key = config.get("api_key", "")
-    base_url = config.get("base_url", "").rstrip("/")
-    model = config.get("model", "")
+    provider_id = str(provider or config.get("provider") or "").strip()
+    active = fun_aiProviders.resolve_provider(config.get("providers") or {}, provider_id)
+    api_key = active["api_key"]
+    model = str(model or config.get("model") or "").strip()
+    chat_url = fun_aiProviders.chat_completions_url(active["base_url"])
     max_tool_rounds = int(config.get("max_tool_rounds") or 50)
+    logger.debug(f"[aiChat] 使用服务商: {active['name']}({provider_id}) | 模型: {model}")
 
     if not api_key:
-        yield {"type": "error", "content": "AI 服务未配置，请在 ai_chat_config.json 中设置 api_key"}
+        yield {"type": "error", "content": "AI 服务未配置，请在对话页打开「AI 服务商」填写对应服务商的 API Key 并启用"}
+        yield {"type": "done"}
+        return
+
+    if not active.get("enabled"):
+        yield {"type": "error", "content": f"服务商「{active['name']}」未启用，请在对话页打开「AI 服务商」开启后重试"}
+        yield {"type": "done"}
+        return
+
+    if not model:
+        yield {"type": "error", "content": "尚未选择对话模型，请在对话页的模型选择器中切换，或打开「AI 服务商」获取模型"}
+        yield {"type": "done"}
+        return
+
+    if not chat_url:
+        yield {"type": "error", "content": "AI 服务地址无效，请在对话页打开「AI 服务商」检查配置"}
         yield {"type": "done"}
         return
 
@@ -714,7 +1125,9 @@ def chat(message, conversation_id=None, username=""):
 
     # 加载历史上下文（含 tool_calls / tool 结果，AI 无需重复调用工具）
     context_messages = get_context_messages(username, conversation_id) if not is_new_conv else []
-    logger.info(f"[aiChat] 对话 {conversation_id} | 新建: {is_new_conv} | 上下文消息数: {len(context_messages)} | 新消息: {message[:50]}")
+    logger.debug(
+        f"[aiChat] 对话 {conversation_id} | 新建: {is_new_conv} | 上下文消息数: {len(context_messages)}"
+    )
 
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     messages.extend(context_messages)
@@ -746,7 +1159,7 @@ def chat(message, conversation_id=None, username=""):
             text_item_saved = True
         title = message[:30] if is_new_conv else None
         save_conversation_turn(username, conversation_id, message, all_context, display_items, title=title)
-        logger.info(
+        logger.debug(
             f"[aiChat] 落盘对话 {conversation_id} | 上下文消息数: {len(all_context)}"
             f" | 展示项: {len(display_items)}"
         )
@@ -755,44 +1168,58 @@ def chat(message, conversation_id=None, username=""):
 
     try:
         for round_num in range(max_tool_rounds):
-            resp = requests.post(
-                f"{base_url}/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json"
-                },
-                json={
-                    "model": model,
-                    "messages": messages,
-                    "tools": TOOLS,
-                    "stream": True
-                },
-                stream=True,
-                timeout=60,
-                proxies=fun_proxy.request_proxies("ai"),
-            )
-
-            if resp.status_code == 401:
-                yield {"type": "error", "content": "认证已过期"}
+            resp = None
+            try:
+                for notice in _post_chat_stream(
+                    chat_url,
+                    {
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json"
+                    },
+                    {
+                        "model": model,
+                        "messages": messages,
+                        "tools": TOOLS,
+                        "stream": True
+                    },
+                    cancel_event=cancel_event,
+                ):
+                    if notice["type"] == "_response":
+                        resp = notice["response"]
+                    else:
+                        # 重试提示实时给到界面，避免看起来像卡死
+                        yield notice
+            except AIRequestError as e:
+                error_text = f"AI 请求失败：{e}"
+                logger.error(f"[aiChat] {error_text}")
+                # 落盘到展示项，避免前端刷新/续接时错误信息被吞掉
+                display_items.append({"type": "text", "content": error_text})
+                yield {"type": "error", "content": error_text}
                 yield {"type": "done"}
                 return
 
-            if resp.status_code != 200:
-                logger.error(f"[aiChat] API 错误: {resp.status_code}, body: {resp.text[:500]}")
-                yield {"type": "error", "content": f"AI 服务返回错误: {resp.status_code}"}
-                yield {"type": "done"}
+            if resp is None:
+                # 用户在重试等待期间点了停止，直接收尾落盘
                 return
 
             aggregated_tool_calls = None
             round_text_parts = []
 
-            for event in _aggregate_stream_events(resp):
-                if event["type"] == "reply_chunk":
-                    full_reply_parts.append(event["content"])
-                    round_text_parts.append(event["content"])
-                    yield event
-                elif event["type"] == "_tool_calls_aggregated":
-                    aggregated_tool_calls = event["tool_calls"]
+            try:
+                for event in _aggregate_stream_events(resp):
+                    if event["type"] == "reply_chunk":
+                        full_reply_parts.append(event["content"])
+                        round_text_parts.append(event["content"])
+                        yield event
+                    elif event["type"] == "_tool_calls_aggregated":
+                        aggregated_tool_calls = event["tool_calls"]
+            except requests.exceptions.RequestException as e:
+                error_text = f"AI 响应中断：{type(e).__name__}: {e}"
+                logger.error(f"[aiChat] {error_text}")
+                display_items.append({"type": "text", "content": error_text})
+                yield {"type": "error", "content": error_text}
+                yield {"type": "done"}
+                return
 
             # ---- 工具调用 ----
             if aggregated_tool_calls:
@@ -805,10 +1232,9 @@ def chat(message, conversation_id=None, username=""):
                     })
 
                 # assistant 消息：保留工具调用前的文本内容
-                assistant_msg = {"role": "assistant", "content": None, "tool_calls": normalized}
                 round_text = "".join(round_text_parts)
-                if round_text:
-                    assistant_msg["content"] = round_text
+                # content 统一用字符串而非 None，兼容 Gemini 等对 null 较严格的服务商
+                assistant_msg = {"role": "assistant", "content": round_text, "tool_calls": normalized}
                 messages.append(assistant_msg)
                 new_context.append(assistant_msg)
 
@@ -854,7 +1280,7 @@ def chat(message, conversation_id=None, username=""):
                     messages.append(tool_msg)
                     new_context.append(tool_msg)
 
-                logger.info(f"[aiChat] 第 {round_num + 1} 轮工具调用完成，继续对话...")
+                logger.debug(f"[aiChat] 第 {round_num + 1} 轮工具调用完成，继续对话...")
                 continue
 
             # ---- 正常结束 ----
@@ -873,7 +1299,7 @@ def chat(message, conversation_id=None, username=""):
 
             yield {"type": "reply_complete", "content": full_reply}
 
-            logger.info(f"[aiChat] 对话完成 - 回复长度: {len(full_reply)}")
+            logger.info(f"[aiChat] 完成 {conversation_id} | {active['name']} / {model} | 回复 {len(full_reply)} 字")
             yield {"type": "done"}
             return
 
@@ -891,11 +1317,15 @@ def chat(message, conversation_id=None, username=""):
     except requests.exceptions.RequestException as e:
         # 流式传输中途断开（ChunkedEncodingError 等）也归到这里
         logger.error(f"[aiChat] API 请求异常: {type(e).__name__} - {str(e)}")
-        yield {"type": "error", "content": "AI 服务连接中断，请稍后重试"}
+        error_text = f"AI 服务连接中断：{type(e).__name__}: {e}"
+        display_items.append({"type": "text", "content": error_text})
+        yield {"type": "error", "content": error_text}
         yield {"type": "done"}
     except Exception as e:
         logger.error(f"[aiChat] 对话处理失败: {str(e)}", exc_info=True)
-        yield {"type": "error", "content": f"AI 对话处理出错: {str(e)}"}
+        error_text = f"AI 对话处理出错：{str(e)}"
+        display_items.append({"type": "text", "content": error_text})
+        yield {"type": "error", "content": error_text}
         yield {"type": "done"}
     finally:
         # 正常结束、报错、被中断都统一在此落盘，保证上下文不因一次失败而丢失

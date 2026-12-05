@@ -2,6 +2,7 @@ import copy
 import hashlib
 import json
 import os
+from utils import fun_aiProviders
 from utils._version import VERSION
 from utils.config_manager import get_config_path, load_json_safe, save_json_safe
 
@@ -50,11 +51,12 @@ DEFAULT_RULE_CONFIG = {
     "rule_list": []
 }
 
+# AI 对话配置：按服务商保存密钥与模型目录，provider 为当前使用的服务商 ID
 DEFAULT_AI_CHAT_CONFIG = {
-    "api_key": "",
-    "base_url": "https://api.deepseek.com",
-    "model": "deepseek-v4-flash",
-    "max_tool_rounds": 50
+    "provider": "deepseek",
+    "model": "",
+    "max_tool_rounds": 50,
+    "providers": {}
 }
 
 DEFAULT_AUTH_CONFIG = {
@@ -172,28 +174,55 @@ def delete_rule(rule_name):
     return is_exist
 
 def get_ai_chat_config():
-    """获取 AI 对话配置，缺失字段自动用默认值补全"""
-    config = load_json(ai_chat_config_path)
-    if not config:
-        config = {}
-    changed = False
-    for key, default_value in DEFAULT_AI_CHAT_CONFIG.items():
-        if key not in config:
-            config[key] = default_value
-            changed = True
-    if changed:
+    """获取 AI 对话配置：归一化为多服务商结构，并自动迁移旧版扁平配置"""
+    raw = load_json(ai_chat_config_path) or {}
+    config = fun_aiProviders.normalize_config(raw)
+    if config != raw:
         save_json_safe(ai_chat_config_path, config)
     return config
 
 def save_ai_chat_config(data):
     """保存 AI 对话配置，未提供的字段保持原值"""
     config = get_ai_chat_config()
-    for key in ("api_key", "base_url", "model"):
-        if key in data:
-            config[key] = data[key]
+    providers = {
+        pid: dict(entry) for pid, entry in (config.get("providers") or {}).items()
+    }
+
+    inbound = data.get("providers")
+    if isinstance(inbound, dict):
+        for pid, entry in inbound.items():
+            pid = str(pid or "").strip()
+            if not pid:
+                continue
+            if entry is None:
+                # 值为 null 表示删除该服务商
+                providers.pop(pid, None)
+            elif isinstance(entry, dict):
+                merged = dict(providers.get(pid) or {})
+                merged.update(entry)
+                providers[pid] = merged
+
+    # 兼容旧版前端只提交 api_key / base_url 的写法
+    if not isinstance(inbound, dict) and ("api_key" in data or "base_url" in data):
+        provider_id = str(data.get("provider") or config.get("provider") or "").strip()
+        entry = dict(providers.get(provider_id) or {})
+        if "api_key" in data:
+            entry["api_key"] = data["api_key"]
+        if "base_url" in data:
+            entry["base_url"] = str(data["base_url"] or "").strip().rstrip("/")
+        providers[provider_id] = entry
+
+    merged = dict(config)
+    if "provider" in data:
+        merged["provider"] = data["provider"]
+    if "model" in data:
+        merged["model"] = data["model"]
     if data.get("max_tool_rounds") is not None:
-        config["max_tool_rounds"] = int(data["max_tool_rounds"])
-    save_json_safe(ai_chat_config_path, config)
+        merged["max_tool_rounds"] = data["max_tool_rounds"]
+    merged["providers"] = providers
+
+    merged = fun_aiProviders.normalize_config(merged)
+    save_json_safe(ai_chat_config_path, merged)
     return True
 
 def get_search_config():

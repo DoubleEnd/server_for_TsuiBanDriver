@@ -20,7 +20,7 @@ CORS(app)
 register_blueprints(app)
 
 if __name__ == "__main__":
-    # 日志：实时写 logs/backend.log，退出时归档到 logs/archive/
+    # 日志：实时写 logs/backend.log，退出时归档到 logs/
     setup_logging()
     atexit.register(archive_log)
 

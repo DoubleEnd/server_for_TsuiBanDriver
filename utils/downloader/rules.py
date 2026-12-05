@@ -197,17 +197,14 @@ def _episode_matches(rule, title):
     return any(low <= episode <= high for low, high in ranges)
 
 
-def matches(rule, only_new=False):
-    """按规则逐条匹配订阅文章，返回文章列表（不产生下载副作用）"""
+def match_articles(rule, feeds):
+    """在给定订阅文章列表中执行规则匹配，返回文章列表（不产生下载副作用）"""
     rule = _normalize(rule)
-    matched_ids = set(rule.get("_matched") or [])
     result = []
-    for feed in rss_store.list_feeds(with_data=True):
+    for feed in feeds:
         if rule["feedIds"] and feed["id"] not in rule["feedIds"]:
             continue
         for article in feed.get("articles") or []:
-            if only_new and article.get("id") in matched_ids:
-                continue
             title = article.get("title") or ""
             if not _title_matches(rule, title):
                 continue
@@ -222,6 +219,16 @@ def matches(rule, only_new=False):
                 "publishedAt": int(article.get("publishedAt") or 0),
             })
     result.sort(key=lambda item: item["publishedAt"], reverse=True)
+    return result
+
+
+def matches(rule, only_new=False):
+    """按规则逐条匹配订阅文章，返回文章列表（不产生下载副作用）"""
+    rule = _normalize(rule)
+    matched_ids = set(rule.get("_matched") or [])
+    result = match_articles(rule, rss_store.list_feeds(with_data=True))
+    if only_new:
+        result = [item for item in result if item.get("id") not in matched_ids]
     return result
 
 

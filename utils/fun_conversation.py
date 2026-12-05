@@ -1,6 +1,7 @@
 # AI 对话持久化管理（按账号存储：data/users/<username>/conversations.json）
 import logging
 import os
+import threading
 import time
 import uuid
 
@@ -10,6 +11,9 @@ from utils.config_manager import get_config_path, load_json_safe, save_json_safe
 logger = logging.getLogger(__name__)
 
 _FILE_NAME = "conversations.json"
+
+# 后台任务可能并发写同一账号的对话文件，读改写过程需要串行
+_lock = threading.RLock()
 
 
 def _path(username):
@@ -102,18 +106,19 @@ def create_conversation(username):
     """为该账号创建新对话，返回对话 ID；账号为空时返回空串"""
     if not username:
         return ""
-    data = _load_conversations(username)
     conv_id = uuid.uuid4().hex[:12]
-    now = time.time()
-    data["conversations"].append({
-        "id": conv_id,
-        "title": "新对话",
-        "created_at": now,
-        "updated_at": now,
-        "context_messages": [],
-        "display_messages": [],
-    })
-    _save_conversations(username, data)
+    with _lock:
+        data = _load_conversations(username)
+        now = time.time()
+        data["conversations"].append({
+            "id": conv_id,
+            "title": "新对话",
+            "created_at": now,
+            "updated_at": now,
+            "context_messages": [],
+            "display_messages": [],
+        })
+        _save_conversations(username, data)
     logger.info(f"[conversation] 创建对话: {username} / {conv_id}")
     return conv_id
 
@@ -122,19 +127,20 @@ def save_conversation_turn(username, conv_id, user_message, context_messages, di
     """保存一个对话轮次：追加用户消息和 AI 回复的展示项，更新完整上下文"""
     if not username:
         return False
-    data = _load_conversations(username)
-    for conv in data["conversations"]:
-        if conv["id"] == conv_id:
-            conv["context_messages"] = context_messages
-            conv["display_messages"].append({"role": "user", "content": user_message})
-            if display_items:
-                conv["display_messages"].append({"role": "assistant", "items": display_items})
-            conv["updated_at"] = time.time()
-            if title:
-                conv["title"] = title
-            _save_conversations(username, data)
-            logger.info(f"[conversation] 保存对话轮次: {username} / {conv_id}, 上下文消息数: {len(context_messages)}")
-            return True
+    with _lock:
+        data = _load_conversations(username)
+        for conv in data["conversations"]:
+            if conv["id"] == conv_id:
+                conv["context_messages"] = context_messages
+                conv["display_messages"].append({"role": "user", "content": user_message})
+                if display_items:
+                    conv["display_messages"].append({"role": "assistant", "items": display_items})
+                conv["updated_at"] = time.time()
+                if title:
+                    conv["title"] = title
+                _save_conversations(username, data)
+                logger.info(f"[conversation] 保存对话轮次: {username} / {conv_id}, 上下文消息数: {len(context_messages)}")
+                return True
     logger.warning(f"[conversation] 对话不存在: {username} / {conv_id}")
     return False
 
@@ -143,13 +149,14 @@ def delete_conversation(username, conv_id):
     """删除该账号下的对话"""
     if not username:
         return False
-    data = _load_conversations(username)
-    before = len(data["conversations"])
-    data["conversations"] = [c for c in data["conversations"] if c["id"] != conv_id]
-    if len(data["conversations"]) < before:
-        _save_conversations(username, data)
-        logger.info(f"[conversation] 删除对话: {username} / {conv_id}")
-        return True
+    with _lock:
+        data = _load_conversations(username)
+        before = len(data["conversations"])
+        data["conversations"] = [c for c in data["conversations"] if c["id"] != conv_id]
+        if len(data["conversations"]) < before:
+            _save_conversations(username, data)
+            logger.info(f"[conversation] 删除对话: {username} / {conv_id}")
+            return True
     return False
 
 
@@ -157,13 +164,14 @@ def rename_conversation(username, conv_id, title):
     """重命名该账号下的对话"""
     if not username:
         return False
-    data = _load_conversations(username)
-    for conv in data["conversations"]:
-        if conv["id"] == conv_id:
-            conv["title"] = title
-            conv["updated_at"] = time.time()
-            _save_conversations(username, data)
-            return True
+    with _lock:
+        data = _load_conversations(username)
+        for conv in data["conversations"]:
+            if conv["id"] == conv_id:
+                conv["title"] = title
+                conv["updated_at"] = time.time()
+                _save_conversations(username, data)
+                return True
     return False
 
 
